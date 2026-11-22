@@ -97,6 +97,11 @@ glm::vec3 Camera::getPosition() const{
     return eye;
 }
 
+// Where the camera is looking, as a vector of length 1.
+glm::vec3 Camera::getDirection() const{
+    return glm::normalize(target);
+}
+
 void Camera::addObserver(CameraObserver& observer){
 	if (std::find(observers.begin(), observers.end(), &observer)!= observers.end()){
 		return;

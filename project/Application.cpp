@@ -9,6 +9,7 @@
 #include <glm/geometric.hpp>
 #include <glm/vec2.hpp>
 
+#include <algorithm>
 #include <cstdlib>
 #include <chrono>
 #include <cmath>
@@ -17,6 +18,7 @@
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <glm/trigonometric.hpp>
@@ -38,6 +40,26 @@
 
 #include "Models/fence/plain_uv.h"
 #include "Models/door/door.h"
+
+// One firefly: a small yellow sphere that flies around, blinks and has its own point light.
+struct Firefly
+{
+    DrawableObject object;
+    Light light;
+    glm::vec3 position{0.0f};
+    glm::vec3 target{0.0f};
+    float speed = 0.5f;
+    float bobPhase = 0.0f;
+};
+
+// One lantern hidden in the night forest. The player looks for them and clicks to collect.
+struct Lantern
+{
+    DrawableObject object;
+    Light light;
+    unsigned int sceneId = 0;
+    bool collected = false;
+};
 
 static void error_callback(int error, const char* description) {
     std::cerr << "GLFW error " << error << ": " << description << '\n';
@@ -145,7 +167,9 @@ void Application::run() {
               << "F1: wood; F2: door; F3: two textures; F4: two models\n"
               << "F5: EB408 classroom with skybox; F6: forest with skydome; 0-9: previous scenes\n"
               << "I: plant trees; M: set a route; P: pick objects; Delete: remove forest objects\n"
-              << "Left click: interact\n";
+              << "Left click: interact\n"
+              << "0: night forest, find the 6 lanterns and click them up close; F: flashlight on/off; "
+                 "G: flashlight edge hard/linear/smoothstep\n";
 
     Camera camera;
     RenderResources resources(camera);
@@ -290,55 +314,147 @@ void Application::run() {
     }
 
     // Night forest (0)
-    // Copy daytime placement while sharing the same GPU meshes.
+    const float nightForestSize = 20.0f;
     DrawableObject nightGroundObject(resources.groundModel, resources.nightGroundProgram);
-    nightGroundObject.getTransformation().scaleFactor = 10.0f;
+    nightGroundObject.getTransformation().scaleFactor = nightForestSize + 5.0f;
     nightGroundObject.getTransformation().offsetY = -1.0f;
     Scene nightForestScene;
     nightForestScene.addObject(nightGroundObject);
 
-    std::vector<DrawableObject> nightTrees;
-    nightTrees.reserve(treeCount);
-    for (int i = 0; i < treeCount; ++i) {
-        nightTrees.emplace_back(resources.treeModel, resources.nightTreeProgram);
-        DrawableObject& tree = nightTrees.back();
-        tree.getTransformation() = trees[i].getTransformation();
-        Transformation& transform = tree.getTransformation();
+    std::uniform_real_distribution<float> nightForestXZ(-nightForestSize, nightForestSize);
+    std::uniform_real_distribution<float> nightTreeScale(0.6f, 1.1f);
 
-        // Leave a clearing between the initial camera and the firefly.
-        if (transform.offsetX > -2.0f && transform.offsetX < 2.0f
-            && transform.offsetZ > -2.0f && transform.offsetZ < 5.0f) {
-            transform.offsetX += transform.offsetX < 0.0f ? -4.0f : 4.0f;
-        }
-        nightForestScene.addObject(tree);
+    // Random spot on the ground, but not in the clearing where the player starts.
+    auto randomNightForestSpot = [&]() {
+        glm::vec2 spot;
+        do {
+            spot = {nightForestXZ(forestGenerator), nightForestXZ(forestGenerator)};
+        } while (spot.x > -2.5f && spot.x < 2.5f && spot.y > -2.5f && spot.y < 5.0f);
+        return spot;
+    };
+
+    const int nightTreeCount = 170;
+    std::vector<DrawableObject> nightTrees;
+    nightTrees.reserve(nightTreeCount);
+    for (int i = 0; i < nightTreeCount; ++i) {
+        nightTrees.emplace_back(resources.treeModel, resources.nightTreeProgram);
+        Transformation& transform = nightTrees.back().getTransformation();
+        const glm::vec2 spot = randomNightForestSpot();
+        transform.offsetX = spot.x;
+        transform.offsetY = -1.0f;
+        transform.offsetZ = spot.y;
+        transform.scaleFactor = nightTreeScale(forestGenerator);
+        transform.angle = forestAngle(forestGenerator);
+        nightForestScene.addObject(nightTrees.back());
     }
 
+    const int nightBushCount = 40;
     std::vector<DrawableObject> nightBushes;
-    nightBushes.reserve(bushCount);
-    for (int i = 0; i < bushCount; ++i) {
+    nightBushes.reserve(nightBushCount);
+    for (int i = 0; i < nightBushCount; ++i) {
         nightBushes.emplace_back(resources.bushModel, resources.nightBushProgram);
-        DrawableObject& bush = nightBushes.back();
-        bush.getTransformation() = bushes[i].getTransformation();
-        Transformation& transform = bush.getTransformation();
-        if (transform.offsetX > -2.0f && transform.offsetX < 2.0f
-            && transform.offsetZ > -2.0f && transform.offsetZ < 5.0f) {
-            transform.offsetX += transform.offsetX < 0.0f ? -4.0f : 4.0f;
-        }
-        nightForestScene.addObject(bush);
+        Transformation& transform = nightBushes.back().getTransformation();
+        const glm::vec2 spot = randomNightForestSpot();
+        transform.offsetX = spot.x;
+        transform.offsetY = -1.0f;
+        transform.offsetZ = spot.y;
+        transform.scaleFactor = bushScaleRange(forestGenerator);
+        transform.angle = forestAngle(forestGenerator);
+        nightForestScene.addObject(nightBushes.back());
     }
 
     const Material vegetation{.useVertexColor = true};
-    const Material soil{.color = {0.18f, 0.12f, 0.06f}};
+    const Material soil{.color = {0.12f, 0.08f, 0.05f}};
     vegetation.apply(resources.nightTreeProgram);
     vegetation.apply(resources.nightBushProgram);
     soil.apply(resources.nightGroundProgram);
 
-    // Firefly: the visible marker for the night light.
-    DrawableObject fireflyObject(resources.sphereModel, resources.yellowProgram);
-    Transformation& fireflyTransform = fireflyObject.getTransformation();
-    fireflyTransform.offsetY = -0.3f;
-    fireflyTransform.scaleFactor = 0.05f;
-    nightForestScene.addObject(fireflyObject);
+    std::uniform_real_distribution<float> fireflyXZ(-12.0f, 12.0f);
+    std::uniform_real_distribution<float> fireflyY(-0.7f, 0.6f);
+    std::uniform_real_distribution<float> fireflySpeed(0.4f, 0.9f);
+    std::uniform_real_distribution<float> fireflyPhase(0.0f, 6.283185f);
+    // Random point in the air above the night ground.
+    auto randomFireflyPoint = [&]() {
+        return glm::vec3(
+            fireflyXZ(forestGenerator),
+            fireflyY(forestGenerator),
+            fireflyXZ(forestGenerator));
+    };
+
+    const glm::vec3 fireflyColor(1.1f, 1.4f, 0.35f);
+    const int fireflyCount = 5;
+    std::vector<Firefly> fireflies;
+    fireflies.reserve(fireflyCount);
+    for (int i = 0; i < fireflyCount; ++i) {
+        fireflies.push_back(Firefly{
+            .object = DrawableObject(resources.sphereModel, resources.yellowProgram),
+            .light = Light{
+                .type = LightType::Point,
+                .color = fireflyColor,
+                .constant = 1.0f,
+                .linear = 0.35f,
+                .quadratic = 0.9f
+            },
+            .position = randomFireflyPoint(),
+            .target = randomFireflyPoint(),
+            .speed = fireflySpeed(forestGenerator),
+            .bobPhase = fireflyPhase(forestGenerator)
+        });
+        fireflies.back().object.getTransformation().scaleFactor = 0.08f;
+        nightForestScene.addObject(fireflies.back().object);
+    }
+
+    ShaderProgram lanternProgram("shaders/basic.vert", "lantern.frag");
+    camera.addObserver(lanternProgram);
+
+    std::uniform_int_distribution<int> randomTree(0, nightTreeCount - 1);
+    std::uniform_real_distribution<float> aroundTree(0.0f, 6.283185f);
+
+    // Puts the lantern on the ground next to a random tree and shows it in the scene.
+    auto hideLantern = [&](Lantern& lantern) {
+        const Transformation& tree = nightTrees[randomTree(forestGenerator)].getTransformation();
+        const float angle = aroundTree(forestGenerator);
+        const glm::vec3 position(
+            tree.offsetX + 0.6f * std::cos(angle),
+            -0.85f,
+            tree.offsetZ + 0.6f * std::sin(angle));
+
+        Transformation& transform = lantern.object.getTransformation();
+        transform.offsetX = position.x;
+        transform.offsetY = position.y;
+        transform.offsetZ = position.z;
+        lantern.light.position = position + glm::vec3(0.0f, 0.1f, 0.0f);
+        lantern.collected = false;
+        lantern.sceneId = nightForestScene.addObject(lantern.object);
+    };
+
+    const int lanternCount = 6;
+    std::vector<Lantern> lanterns;
+    lanterns.reserve(lanternCount);
+    for (int i = 0; i < lanternCount; ++i) {
+        lanterns.push_back(Lantern{
+            .object = DrawableObject(resources.sphereModel, lanternProgram),
+            .light = Light{
+                .type = LightType::Point,
+                .color = {1.6f, 0.9f, 0.3f},
+                .constant = 1.0f,
+                .linear = 0.7f,
+                .quadratic = 1.2f
+            }
+        });
+        lanterns.back().object.getTransformation().scaleFactor = 0.07f;
+        hideLantern(lanterns.back());
+    }
+    int collectedLanterns = 0;
+
+    const glm::vec3 lampPosition(1.4f, 0.6f, -0.5f);
+    DrawableObject lampObject(resources.sphereModel, resources.yellowProgram);
+    Transformation& lampTransform = lampObject.getTransformation();
+    lampTransform.offsetX = lampPosition.x;
+    lampTransform.offsetY = lampPosition.y;
+    lampTransform.offsetZ = lampPosition.z;
+    lampTransform.scaleFactor = 0.1f;
+    nightForestScene.addObject(lampObject);
 
     DrawableObject sunObject(resources.sphereModel, resources.yellowProgram);
     Transformation& sunTransform = sunObject.getTransformation();
@@ -550,25 +666,54 @@ void Application::run() {
     const Light specularTestLight{.position = {0.0f, 0.0f, -3.0f}};
     const Light classroomLight{.position = {0.0f, 1.1f, 3.8f}};
     Light solarLight;
-    Light nightLight{
-        .position = {
-            fireflyTransform.offsetX,
-            fireflyTransform.offsetY,
-            fireflyTransform.offsetZ
-        },
-        .color = {2.0f, 1.8f, 0.8f},
-        .attenuationFactors = {1.0f, 0.7f, 1.8f}
+    const Light lampLight{
+        .type = LightType::Spot,
+        .position = lampPosition,
+        .direction = {0.0f, -1.0f, 0.0f},
+        .color = {2.2f, 1.4f, 0.6f},
+        .constant = 1.0f,
+        .linear = 0.14f,
+        .quadratic = 0.07f,
+        .innerAngle = 30.0f,
+        .outerAngle = 50.0f
     };
-    nightLight.apply(resources.nightTreeProgram);
-    nightLight.apply(resources.nightBushProgram);
-    nightLight.apply(resources.nightGroundProgram);
+
+    const Light moonLight{
+        .type = LightType::Directional,
+        .direction = {-0.4f, -1.0f, -0.3f},
+        .color = {0.06f, 0.07f, 0.12f}
+    };
+
+    Light flashlight{
+        .type = LightType::Spot,
+        .color = {3.2f, 2.9f, 2.4f},
+        .constant = 1.0f,
+        .linear = 0.045f,
+        .quadratic = 0.0075f,
+        .innerAngle = 11.0f,
+        .outerAngle = 19.0f
+    };
+    glm::vec3 flashlightDirection = camera.getDirection();
+    bool flashlightOn = false;
+    bool flashlightKeyWasDown = false;
+    std::string windowTitle = "ZPG";
+
+    int spotEdgeMode = 2;
+    bool spotEdgeKeyWasDown = false;
 
     const ShaderProgram* lightingPrograms[] = {
         &resources.lambertProgram, &resources.phongProgram, &resources.blinnProgram,
-        &resources.normalTestProgram, &resources.specularTestProgram,
-        &resources.nightTreeProgram, &resources.nightBushProgram,
+        &resources.normalTestProgram, &resources.specularTestProgram
+    };
+
+    const ShaderProgram* nightPrograms[] = {
+        &resources.nightTreeProgram,
+        &resources.nightBushProgram,
         &resources.nightGroundProgram
     };
+    // Same as MAX_LIGHTS in night.frag.
+    const int maxNightLights = 16;
+    std::vector<Light> nightLights;
 
     Scene* activeScene = &loginScene;
     DrawableObject* activeObject = &logoObject;
@@ -703,7 +848,7 @@ void Application::run() {
 
         if (glfwGetKey(window, GLFW_KEY_0) == GLFW_PRESS) {
             activeScene = &nightForestScene;
-            activeObject = &fireflyObject;
+            activeObject = nullptr;
             skyMode = SkyRenderer::Mode::None;
         }
 
@@ -759,6 +904,21 @@ void Application::run() {
         if (glfwGetKey(window, GLFW_KEY_P) == GLFW_PRESS) {
             interactionMode = InteractionMode::Pick;
         }
+        const bool flashlightKeyDown = glfwGetKey(window, GLFW_KEY_F) == GLFW_PRESS;
+        if (flashlightKeyDown && !flashlightKeyWasDown) {
+            flashlightOn = !flashlightOn;
+            std::cout << "Flashlight " << (flashlightOn ? "on" : "off") << '\n';
+        }
+        flashlightKeyWasDown = flashlightKeyDown;
+
+        const bool spotEdgeKeyDown = glfwGetKey(window, GLFW_KEY_G) == GLFW_PRESS;
+        if (spotEdgeKeyDown && !spotEdgeKeyWasDown) {
+            spotEdgeMode = (spotEdgeMode + 1) % 3;
+            const char* names[] = {"hard", "linear", "smoothstep"};
+            std::cout << "Flashlight edge: " << names[spotEdgeMode] << '\n';
+        }
+        spotEdgeKeyWasDown = spotEdgeKeyDown;
+
         if (interactionMode == InteractionMode::Delete && activeScene != &forestScene) {
             interactionMode = InteractionMode::Pick;
         }
@@ -767,6 +927,7 @@ void Application::run() {
         }
 
         input.update(activeObject, deltaTime);
+
         if (!updateViewportAndProjection(window, camera)) {
             glfwPollEvents();
             continue;
@@ -794,12 +955,71 @@ void Application::run() {
         } else if (activeScene == &specularTestScene) {
             activeLight = &specularTestLight;
         } else if (activeScene == &nightForestScene) {
-            nightLight.position = {
-                fireflyTransform.offsetX,
-                fireflyTransform.offsetY,
-                fireflyTransform.offsetZ
-            };
-            activeLight = &nightLight;
+            const float time = static_cast<float>(lastTime);
+            for (Firefly& firefly : fireflies) {
+                const glm::vec3 toTarget = firefly.target - firefly.position;
+                if (glm::length(toTarget) < 0.1f) {
+                    firefly.target = randomFireflyPoint();
+                } else {
+                    firefly.position += glm::normalize(toTarget) * firefly.speed * deltaTime;
+                }
+
+                const float bob = 0.06f * std::sin(3.0f * time + firefly.bobPhase);
+
+                float glow = 0.5f + 0.5f * std::sin(1.7f * time + 3.0f * firefly.bobPhase);
+                glow = glow * glow;
+
+                Transformation& transform = firefly.object.getTransformation();
+                transform.offsetX = firefly.position.x;
+                transform.offsetY = firefly.position.y + bob;
+                transform.offsetZ = firefly.position.z;
+                transform.scaleFactor = 0.08f * (0.3f + 0.7f * glow);
+                firefly.light.position = {transform.offsetX, transform.offsetY, transform.offsetZ};
+                firefly.light.color = fireflyColor * glow;
+            }
+
+            const glm::vec3 eye = camera.getPosition();
+            const glm::vec3 look = glm::normalize(camera.getDirection() - glm::vec3(0.0f, 0.15f, 0.0f));
+            const glm::vec3 right = glm::normalize(glm::cross(look, glm::vec3(0.0f, 1.0f, 0.0f)));
+            flashlightDirection = glm::normalize(
+                glm::mix(flashlightDirection, look, std::min(1.0f, 12.0f * deltaTime)));
+            flashlight.position = eye + 0.15f * right - glm::vec3(0.0f, 0.1f, 0.0f);
+            flashlight.direction = flashlightDirection;
+
+            nightLights.clear();
+            if (flashlightOn) {
+                nightLights.push_back(flashlight);
+            }
+            nightLights.push_back(moonLight);
+            nightLights.push_back(lampLight);
+            for (const Lantern& lantern : lanterns) {
+                if (!lantern.collected) {
+                    nightLights.push_back(lantern.light);
+                }
+            }
+            for (const Firefly& firefly : fireflies) {
+                nightLights.push_back(firefly.light);
+            }
+            const int lightCount = std::min(static_cast<int>(nightLights.size()), maxNightLights);
+
+            const std::string title = "ZPG | lanterns " + std::to_string(collectedLanterns)
+                + "/" + std::to_string(lanternCount);
+            if (title != windowTitle) {
+                windowTitle = title;
+                glfwSetWindowTitle(window, windowTitle.c_str());
+            }
+
+            for (const ShaderProgram* program : nightPrograms) {
+                for (int i = 0; i < lightCount; ++i) {
+                    nightLights[i].applyAt(*program, i);
+                }
+                program->setUniform("numberOfLights", lightCount);
+                program->setUniform("spotEdgeMode", spotEdgeMode);
+            }
+        }
+        if (activeScene != &nightForestScene && windowTitle != "ZPG") {
+            windowTitle = "ZPG";
+            glfwSetWindowTitle(window, windowTitle.c_str());
         }
         for (const ShaderProgram* program : lightingPrograms) {
             activeLight->applyPosition(*program);
@@ -844,6 +1064,35 @@ void Application::run() {
                 if (clickedObject == nullptr) {
                     std::cout << "Background (ID 0)\n";
                     continue;
+                }
+
+                if (activeScene == &nightForestScene) {
+                    Lantern* clickedLantern = nullptr;
+                    for (Lantern& lantern : lanterns) {
+                        if (!lantern.collected && lantern.sceneId == id) {
+                            clickedLantern = &lantern;
+                        }
+                    }
+                    if (clickedLantern != nullptr) {
+                        if (glm::distance(camera.getPosition(), clickedLantern->light.position) > 3.0f) {
+                            std::cout << "Too far away, come closer\n";
+                            continue;
+                        }
+
+                        nightForestScene.removeObject(id);
+                        clickedLantern->collected = true;
+                        ++collectedLanterns;
+                        std::cout << "Lantern found " << collectedLanterns << '/' << lanternCount << '\n';
+
+                        if (collectedLanterns == lanternCount) {
+                            std::cout << "All lanterns found! New ones are hidden in the forest\n";
+                            collectedLanterns = 0;
+                            for (Lantern& lantern : lanterns) {
+                                hideLantern(lantern);
+                            }
+                        }
+                        continue;
+                    }
                 }
 
                 const bool picking = interactionMode == InteractionMode::Pick;
@@ -955,6 +1204,7 @@ void Application::run() {
     camera.removeObserver(textureProgram);
     camera.removeObserver(multiTextureProgram);
     camera.removeObserver(importedProgram);
+    camera.removeObserver(lanternProgram);
 }
 
 Application::~Application() {
